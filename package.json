@@ -1,0 +1,41 @@
+{
+  "name": "angel-troncoso-portfolio",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Portafolio profesional y CV interactivo 3D de Ángel Gabriel Troncoso Lloncón — Data Analyst, BI & AI Engineer, optimizado para Google Cloud Free Tier.",
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "build:cloudrun": "node -e \"process.env.BUILD_MODE='standalone'; require('child_process').execSync('npx next build', {stdio:'inherit'})\"",
+    "build:static": "node -e \"process.env.BUILD_MODE='export'; require('child_process').execSync('npx next build', {stdio:'inherit'})\"",
+    "start": "next start",
+    "lint": "eslint .",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@react-three/drei": "^10.7.9",
+    "@react-three/fiber": "^9.8.2",
+    "@react-three/postprocessing": "^3.2.2",
+    "clsx": "^2.1.1",
+    "framer-motion": "^12.34.0",
+    "gsap": "^3.15.1",
+    "lucide-react": "^1.91.0",
+    "next": "^16.5.1",
+    "postprocessing": "^6.38.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "tailwind-merge": "^3.5.0",
+    "three": "^0.183.2"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "^4.3.5",
+    "@types/node": "^22.15.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@types/three": "^0.183.0",
+    "eslint": "^9.39.0",
+    "eslint-config-next": "^16.5.1",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^5.9.3"
+  }
+}
