@@ -8,7 +8,10 @@ import * as THREE from "three";
 export interface LipSyncTelemetry {
   mouthOpen: number;
   mouthWidth: number;
+  roundness: number;
+  smile: number;
   isSpeaking: boolean;
+  isListening: boolean;
 }
 
 interface TalkingPortraitCanvasProps {
@@ -24,131 +27,112 @@ const VERTEX_SHADER = /* glsl */ `
   void main() {
     vUv = uv;
     vec3 pos = position;
-    float breath = sin(uTime * 1.45) * 0.005 * (1.0 - uv.y);
-    pos.z += breath * (1.0 + uSpeaking * 0.35);
+
+    // Gentle 2.5D facial depth bulge so subtle head turns feel volumetric instead of flat
+    vec2 center = uv - vec2(0.5, 0.52);
+    float faceMask = exp(-dot(center, center) * 6.5);
+    float breath = sin(uTime * 1.4) * 0.008 * (1.0 - uv.y);
+    pos.z += faceMask * 0.14 + breath * (1.0 + uSpeaking * 0.35);
+
     gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0);
   }
 `;
 
+// 4x2 sprite atlas (/images/avatar/avatar-sheet.webp):
+// Row 0 (top):    0 = neutral, 1 = blink, 2 = soft, 3 = medium
+// Row 1 (bottom): 4 = wide,    5 = round, 6 = smile
 const FRAGMENT_SHADER = /* glsl */ `
   precision highp float;
 
   varying vec2 vUv;
   uniform sampler2D uTexture;
   uniform float uTime;
-  uniform float uMouthOpen;
-  uniform float uMouthWidth;
-  uniform float uBlink;
   uniform float uSpeaking;
+  uniform float uMouthOpen;
+  uniform float uBlink;
+  uniform float uReady;
+  uniform vec4 uWeightsA; // neutral, soft, medium, wide
+  uniform vec3 uWeightsB; // round, smile, unused
 
-  // Calibrated UV coordinates on public/images/angel-portrait-cutout.png (400x400)
-  const vec2 MOUTH_CENTER = vec2(0.510, 0.382);
-  const float MOUTH_HALF_W = 0.084;
-  const vec2 LEFT_EYE = vec2(0.405, 0.625);
-  const vec2 RIGHT_EYE = vec2(0.625, 0.625);
-
-  float eyeBlinkMask(vec2 uv, vec2 center) {
-    vec2 d = (uv - center) / vec2(0.056, 0.025);
-    return smoothstep(1.0, 0.25, dot(d, d));
+  vec3 sampleAtlas(int index, vec2 localUv) {
+    float idx = float(index);
+    float col = mod(idx, 4.0);
+    float rowFromTop = floor(idx / 4.0);
+    float rowOffsetV = 0.5 * (1.0 - rowFromTop);
+    vec2 safeUv = clamp(localUv, vec2(0.003), vec2(0.997));
+    vec2 atlasUv = vec2(col * 0.25 + safeUv.x * 0.25, rowOffsetV + safeUv.y * 0.5);
+    return texture2D(uTexture, atlasUv).rgb;
   }
 
   void main() {
     vec2 uv = vUv;
-    float openAmt = clamp(uMouthOpen, 0.0, 1.0);
+    float portalDist = length(uv - vec2(0.5, 0.5));
 
-    // 1. Continuous C0/C1 elliptical mouth & jaw articulation (zero sharp cuts)
-    float dx = uv.x - MOUTH_CENTER.x;
-    float dy = uv.y - MOUTH_CENTER.y;
+    // Subtle organic framing & conversational breathing inside the circular portal
+    vec2 headShift = vec2(
+      sin(uTime * 0.9) * 0.0022,
+      sin(uTime * 1.45) * 0.0026 + uMouthOpen * 0.0025
+    );
+    vec2 localUv = uv - headShift;
 
-    float horizBell = exp(-pow(dx / MOUTH_HALF_W, 2.0) * 1.4);
-    float lowerOpen = openAmt * 0.0145 * horizBell;
-    float upperOpen = openAmt * 0.0045 * horizBell;
+    // Accumulate weighted real Nano Banana 3 frames (at most 2-3 active weights at once)
+    vec3 portrait = vec3(0.0);
+    float totalW = 0.0;
 
-    // Gentle horizontal lip corner movement during speech
-    float cornerStretch = uMouthWidth * 0.008 * exp(-pow(dy / 0.04, 2.0)) * horizBell;
+    if (uWeightsA.x > 0.005) { portrait += sampleAtlas(0, localUv) * uWeightsA.x; totalW += uWeightsA.x; }
+    if (uWeightsA.y > 0.005) { portrait += sampleAtlas(2, localUv) * uWeightsA.y; totalW += uWeightsA.y; }
+    if (uWeightsA.z > 0.005) { portrait += sampleAtlas(3, localUv) * uWeightsA.z; totalW += uWeightsA.z; }
+    if (uWeightsA.w > 0.005) { portrait += sampleAtlas(4, localUv) * uWeightsA.w; totalW += uWeightsA.w; }
+    if (uWeightsB.x > 0.005) { portrait += sampleAtlas(5, localUv) * uWeightsB.x; totalW += uWeightsB.x; }
+    if (uWeightsB.y > 0.005) { portrait += sampleAtlas(6, localUv) * uWeightsB.y; totalW += uWeightsB.y; }
 
-    vec2 sampleUv = uv;
-    sampleUv.x -= sign(dx) * cornerStretch * smoothstep(0.0, 0.075, abs(dx));
+    portrait = totalW > 0.001 ? portrait / totalW : sampleAtlas(0, localUv);
 
-    float midY = 0.5 * (upperOpen - lowerOpen);
-    float halfH = 0.5 * (upperOpen + lowerOpen);
-
-    if (openAmt > 0.01) {
-      if (dy >= upperOpen) {
-        float distAbove = dy - upperOpen;
-        float upperEnv = exp(-pow(distAbove / 0.042, 2.0));
-        sampleUv.y -= upperOpen * upperEnv;
-      } else if (dy <= -lowerOpen) {
-        float distBelow = (-lowerOpen) - dy;
-        float jawEnv = exp(-pow(distBelow / 0.145, 2.0)) * exp(-pow(dx / 0.165, 2.0));
-        sampleUv.y += lowerOpen * jawEnv;
-      } else {
-        // Continuous mapping across the lip seam so upper/lower lips never tear
-        float safeHalfH = max(0.0005, halfH);
-        float normY = clamp((dy - midY) / safeHalfH, -1.0, 1.0);
-        sampleUv.y = MOUTH_CENTER.y + normY * 0.0018;
+    // Composite real blink eyelids cleanly over the upper-eye region even mid-speech
+    if (uBlink > 0.005) {
+      vec2 eyeCenter = vec2(0.513, 0.650);
+      vec2 eyeDist = (localUv - eyeCenter) / vec2(0.225, 0.095);
+      float eyeMask = smoothstep(1.25, 0.35, dot(eyeDist, eyeDist));
+      if (eyeMask > 0.005) {
+        vec3 blinkCol = sampleAtlas(1, localUv);
+        portrait = mix(portrait, blinkCol, eyeMask * uBlink);
       }
     }
 
-    // 2. Sample clean cutout RGBA portrait
-    vec4 baseTex = texture2D(uTexture, clamp(sampleUv, 0.002, 0.998));
-    vec3 portraitCol = baseTex.rgb;
+    // Smooth dark obsidian fade at portal edge + reactive cyan/violet cosmic aura
+    vec3 obsidianBg = vec3(0.027, 0.048, 0.106);
+    vec3 col = mix(obsidianBg, portrait, uReady);
 
-    // 3. Natural blinking via eyelid sample blend
-    float blinkL = eyeBlinkMask(uv, LEFT_EYE);
-    float blinkR = eyeBlinkMask(uv, RIGHT_EYE);
-    float blinkMask = clamp(max(blinkL, blinkR) * uBlink, 0.0, 1.0);
-
-    if (blinkMask > 0.01) {
-      vec2 lidSampleUv = clamp(sampleUv + vec2(0.0, 0.025), 0.002, 0.998);
-      vec3 lidColor = texture2D(uTexture, lidSampleUv).rgb * 0.94;
-      portraitCol = mix(portraitCol, lidColor, blinkMask * 0.9);
-    }
-
-    // 4. Organic dark oral-cavity shading inside the elliptical aperture (NO white blocks)
-    if (openAmt > 0.03) {
-      float safeHalfH = max(0.0022, halfH);
-      float ellipseR = length(vec2(dx / (MOUTH_HALF_W * 0.92), (dy - midY) / safeHalfH));
-      float cavityMask = smoothstep(1.05, 0.25, ellipseR) * smoothstep(0.03, 0.22, openAmt);
-      vec3 warmCavity = vec3(0.11, 0.042, 0.042);
-      portraitCol = mix(portraitCol, warmCavity, cavityMask * 0.86);
-
-      // Subtle chin shadow beneath lower lip as jaw drops
-      float chinShadow = exp(-pow((dy + lowerOpen + 0.012) / 0.018, 2.0)) * horizBell * openAmt;
-      portraitCol *= (1.0 - chinShadow * 0.14);
-    }
-
-    // 5. Composite over futuristic obsidian cosmic portal (zero white studio background)
-    float portalDist = length(uv - vec2(0.5, 0.5));
-    vec3 bgTop = vec3(0.035, 0.055, 0.12);
-    vec3 bgBot = vec3(0.02, 0.03, 0.075);
-    vec3 cosmicBg = mix(bgBot, bgTop, uv.y);
-
-    // Subtle radial aura behind head silhouette
-    float aura = exp(-pow(portalDist / 0.34, 2.0)) * (0.28 + uSpeaking * 0.18);
+    float edgeFade = smoothstep(0.32, 0.475, portalDist);
     vec3 auraCol = mix(vec3(0.133, 0.827, 0.933), vec3(0.545, 0.361, 0.965), 0.45);
-    cosmicBg += auraCol * aura * 0.45;
+    col = mix(col, obsidianBg + auraCol * (0.09 + uSpeaking * 0.08 + uMouthOpen * 0.06), edgeFade * 0.65);
 
-    float fgAlpha = smoothstep(0.10, 0.88, baseTex.a);
-    vec3 col = mix(cosmicBg, portraitCol, fgAlpha);
+    // Subtle holographic scanline shimmer restricted strictly to outer dark edge
+    float scan = sin(uv.y * 210.0 + uTime * 2.5) * 0.008 * edgeFade;
+    col += auraCol * scan;
 
-    // Soft circular portal clip & reactive cyan/violet rim
-    float portalAlpha = smoothstep(0.478, 0.448, portalDist);
-    float rim = smoothstep(0.478, 0.458, portalDist) * smoothstep(0.428, 0.455, portalDist);
+    // Circular portal clip & reactive cyan/violet rim
+    float portalAlpha = smoothstep(0.482, 0.450, portalDist);
+    float rim = smoothstep(0.482, 0.460, portalDist) * smoothstep(0.432, 0.457, portalDist);
     vec3 rimCol = mix(
       vec3(0.133, 0.827, 0.933),
       vec3(0.545, 0.361, 0.965),
       0.5 + 0.5 * sin(uTime * 1.6 + uv.x * 4.0)
     );
-    col += rimCol * rim * (0.68 + uSpeaking * 0.7 + openAmt * 0.55);
-
-    // Subtle holographic scanline shimmer over background only
-    float scan = sin(uv.y * 200.0 + uTime * 2.5) * 0.010 * (1.0 - fgAlpha * 0.65);
-    col += rimCol * scan;
+    col += rimCol * rim * (0.65 + uSpeaking * 0.65 + uMouthOpen * 0.5);
 
     gl_FragColor = vec4(col, portalAlpha);
   }
 `;
+
+function clamp01(v: number): number {
+  return Math.min(1, Math.max(0, v));
+}
+
+function smoothstep(edge0: number, edge1: number, x: number): number {
+  const t = clamp01((x - edge0) / (edge1 - edge0));
+  return t * t * (3 - 2 * t);
+}
 
 function PortraitMesh({
   telemetryRef,
@@ -158,14 +142,25 @@ function PortraitMesh({
   const meshRef = useRef<THREE.Mesh>(null);
   const ringRef = useRef<THREE.Mesh>(null);
   const materialRef = useRef<THREE.ShaderMaterial>(null);
+  const readyRef = useRef(0);
+  const smoothOpenRef = useRef(0);
+  const smoothRoundRef = useRef(0);
+  const smoothSmileRef = useRef(0.25);
+  const nextBlinkAtRef = useRef(3.2);
+  const blinkStartRef = useRef(-1);
   const { pointer } = useThree();
 
   const texture = useMemo(() => {
     const loader = new THREE.TextureLoader();
-    const tex = loader.load("/images/angel-portrait-cutout.png");
+    const tex = loader.load("/images/avatar/avatar-sheet.webp", () => {
+      readyRef.current = 1;
+    });
     tex.colorSpace = THREE.SRGBColorSpace;
+    tex.generateMipmaps = false;
     tex.minFilter = THREE.LinearFilter;
     tex.magFilter = THREE.LinearFilter;
+    tex.wrapS = THREE.ClampToEdgeWrapping;
+    tex.wrapT = THREE.ClampToEdgeWrapping;
     return tex;
   }, []);
 
@@ -173,10 +168,12 @@ function PortraitMesh({
     () => ({
       uTexture: { value: texture },
       uTime: { value: 0 },
-      uMouthOpen: { value: 0 },
-      uMouthWidth: { value: 0 },
-      uBlink: { value: 0 },
       uSpeaking: { value: 0 },
+      uMouthOpen: { value: 0 },
+      uBlink: { value: 0 },
+      uReady: { value: 0 },
+      uWeightsA: { value: new THREE.Vector4(1, 0, 0, 0) },
+      uWeightsB: { value: new THREE.Vector3(0, 0, 0) },
     }),
     [texture]
   );
@@ -190,55 +187,138 @@ function PortraitMesh({
   useFrame((state, delta) => {
     const d = Math.min(delta, 0.05);
     const t = state.clock.elapsedTime;
-    const { mouthOpen, mouthWidth, isSpeaking } = telemetryRef.current;
+    const { mouthOpen, roundness, smile, isSpeaking, isListening } =
+      telemetryRef.current;
+
+    // Asymmetric natural lip inertia: fast vocal attack, smooth organic release
+    const openRate = mouthOpen > smoothOpenRef.current ? 24 : 15;
+    smoothOpenRef.current = THREE.MathUtils.lerp(
+      smoothOpenRef.current,
+      clamp01(mouthOpen),
+      Math.min(1, d * openRate)
+    );
+    smoothRoundRef.current = THREE.MathUtils.lerp(
+      smoothRoundRef.current,
+      clamp01(roundness),
+      Math.min(1, d * 12)
+    );
+
+    const idleSmileWave = 0.28 + 0.26 * Math.sin(t * 0.55);
+    const targetSmile = isSpeaking
+      ? Math.min(0.45, Math.max(0, smile))
+      : isListening
+        ? 0.62
+        : idleSmileWave;
+    smoothSmileRef.current = THREE.MathUtils.lerp(
+      smoothSmileRef.current,
+      targetSmile,
+      Math.min(1, d * 4.5)
+    );
+
+    const open = smoothOpenRef.current;
+    const round = smoothRoundRef.current;
+    const smileAmt = smoothSmileRef.current;
+
+    // Piecewise interpolation along neutral -> soft -> medium -> wide
+    let wNeutral = 0;
+    let wSoft = 0;
+    let wMedium = 0;
+    let wWide = 0;
+
+    if (open < 0.28) {
+      const k = open / 0.28;
+      wNeutral = 1 - k;
+      wSoft = k;
+    } else if (open < 0.62) {
+      const k = (open - 0.28) / 0.34;
+      wSoft = 1 - k;
+      wMedium = k;
+    } else {
+      const k = (open - 0.62) / 0.38;
+      wMedium = 1 - k;
+      wWide = k;
+    }
+
+    // Shift mid/open vowels into rounded 'o'/'u' mouth shape when roundness rises
+    const roundShare = round * smoothstep(0.12, 0.45, open) * 0.85;
+    const wRound = (wSoft * 0.5 + wMedium + wWide * 0.65) * roundShare;
+    const scaleNonRound = 1 - roundShare;
+    wSoft *= 1 - roundShare * 0.5;
+    wMedium *= scaleNonRound;
+    wWide *= 1 - roundShare * 0.65;
+
+    // Blend warm smile smoothly when mouth is resting or gently speaking
+    const smileShare = smileAmt * (1 - smoothstep(0.08, 0.36, open));
+    const wSmile = wNeutral * smileShare;
+    wNeutral *= 1 - smileShare;
+
+    const sum = wNeutral + wSoft + wMedium + wWide + wRound + wSmile || 1;
+
+    // Organic natural blink timing (170ms asymmetric close/open every ~3.2-5.4s)
+    if (blinkStartRef.current < 0 && t >= nextBlinkAtRef.current) {
+      blinkStartRef.current = t;
+      nextBlinkAtRef.current = t + 3.1 + ((Math.sin(t * 17.3) + 1) * 1.15);
+    }
+    let blinkVal = 0;
+    if (blinkStartRef.current >= 0) {
+      const bt = (t - blinkStartRef.current) / 0.17;
+      if (bt >= 1) {
+        blinkStartRef.current = -1;
+      } else {
+        blinkVal = Math.sin(Math.pow(bt, 0.82) * Math.PI);
+      }
+    }
 
     const mat = materialRef.current;
     if (mat) {
       mat.uniforms.uTime.value = t;
-      mat.uniforms.uMouthOpen.value = THREE.MathUtils.lerp(
-        mat.uniforms.uMouthOpen.value,
-        mouthOpen,
-        d * 20
-      );
-      mat.uniforms.uMouthWidth.value = THREE.MathUtils.lerp(
-        mat.uniforms.uMouthWidth.value,
-        mouthWidth,
-        d * 14
+      mat.uniforms.uMouthOpen.value = open;
+      mat.uniforms.uBlink.value = blinkVal;
+      mat.uniforms.uReady.value = THREE.MathUtils.lerp(
+        mat.uniforms.uReady.value,
+        readyRef.current,
+        Math.min(1, d * 8)
       );
       mat.uniforms.uSpeaking.value = THREE.MathUtils.lerp(
         mat.uniforms.uSpeaking.value,
         isSpeaking ? 1 : 0,
-        d * 8
+        Math.min(1, d * 8)
       );
-
-      const cycle = t % 4.2;
-      const blinkVal =
-        cycle > 3.95 ? Math.sin(((cycle - 3.95) / 0.22) * Math.PI) : 0;
-      mat.uniforms.uBlink.value = Math.max(0, blinkVal);
+      mat.uniforms.uWeightsA.value.set(
+        wNeutral / sum,
+        wSoft / sum,
+        wMedium / sum,
+        wWide / sum
+      );
+      mat.uniforms.uWeightsB.value.set(wRound / sum, wSmile / sum, 0);
     }
 
     if (meshRef.current) {
-      const targetRotY =
-        pointer.x * 0.14 + (isSpeaking ? Math.sin(t * 2.2) * 0.032 : 0);
-      const targetRotX =
-        -pointer.y * 0.09 + (isSpeaking ? Math.cos(t * 1.8) * 0.022 : 0);
+      const convNod = isSpeaking
+        ? Math.sin(t * 2.1) * 0.02 + Math.sin(t * 3.7) * open * 0.018
+        : Math.sin(t * 0.8) * 0.008;
+      const convTurn = isSpeaking
+        ? Math.sin(t * 1.35) * 0.028
+        : Math.sin(t * 0.55) * 0.012;
+      const targetRotY = pointer.x * 0.08 + convTurn;
+      const targetRotX = -pointer.y * 0.055 + convNod;
       meshRef.current.rotation.y = THREE.MathUtils.lerp(
         meshRef.current.rotation.y,
         targetRotY,
-        d * 4.5
+        Math.min(1, d * 4.5)
       );
       meshRef.current.rotation.x = THREE.MathUtils.lerp(
         meshRef.current.rotation.x,
         targetRotX,
-        d * 4.5
+        Math.min(1, d * 4.5)
       );
     }
 
     if (ringRef.current) {
       ringRef.current.rotation.z += d * (isSpeaking ? 0.55 : 0.18);
-      const scale = 1 + mouthOpen * 0.04;
+      const scale = 1 + open * 0.035;
       ringRef.current.scale.setScalar(
-        THREE.MathUtils.lerp(ringRef.current.scale.x, scale, d * 12)
+        THREE.MathUtils.lerp(ringRef.current.scale.x, scale, Math.min(1, d * 12))
       );
     }
   });
@@ -246,7 +326,7 @@ function PortraitMesh({
   return (
     <group>
       <mesh ref={meshRef}>
-        <planeGeometry args={[3.12, 3.12, 24, 24]} />
+        <planeGeometry args={[3.14, 3.14, 28, 28]} />
         <shaderMaterial
           ref={materialRef}
           vertexShader={VERTEX_SHADER}
@@ -257,7 +337,7 @@ function PortraitMesh({
       </mesh>
 
       <mesh ref={ringRef} position={[0, 0, -0.05]}>
-        <ringGeometry args={[1.53, 1.57, 96]} />
+        <ringGeometry args={[1.54, 1.58, 96]} />
         <meshBasicMaterial
           color="#22d3ee"
           transparent

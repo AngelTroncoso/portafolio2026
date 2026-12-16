@@ -82,12 +82,25 @@ export function TalkingAvatarHub() {
   );
   const [awaitingGesture, setAwaitingGesture] = useState(false);
   const [fallbackMouth, setFallbackMouth] = useState(0);
+  const [fallbackRoundness, setFallbackRoundness] = useState(0);
+
+  const shouldRender3DRef = useRef(capability.shouldRender3D);
+  useEffect(() => {
+    shouldRender3DRef.current = capability.shouldRender3D;
+  }, [capability.shouldRender3D]);
 
   const telemetryRef = useRef<LipSyncTelemetry>({
     mouthOpen: 0,
     mouthWidth: 0,
+    roundness: 0,
+    smile: 0.25,
     isSpeaking: false,
+    isListening: false,
   });
+
+  useEffect(() => {
+    telemetryRef.current.isListening = isListening;
+  }, [isListening]);
 
   const audioCtxRef = useRef<AudioContext | null>(null);
   const audioBufferRef = useRef<AudioBuffer | null>(null);
@@ -124,8 +137,16 @@ export function TalkingAvatarHub() {
       }
       sourceRef.current = null;
     }
-    telemetryRef.current = { mouthOpen: 0, mouthWidth: 0, isSpeaking: false };
+    telemetryRef.current = {
+      mouthOpen: 0,
+      mouthWidth: 0,
+      roundness: 0,
+      smile: 0.35,
+      isSpeaking: false,
+      isListening: telemetryRef.current.isListening,
+    };
     setFallbackMouth(0);
+    setFallbackRoundness(0);
   }, []);
 
   const stopPlayback = useCallback(() => {
@@ -173,31 +194,56 @@ export function TalkingAvatarHub() {
       setIsSpeaking(true);
       setAwaitingGesture(false);
 
+      let lastFallbackSync = 0;
       const sampleMouth = () => {
         analyser.getByteFrequencyData(freqData);
-        let vocalSum = 0;
-        const startBin = 3;
-        const endBin = Math.min(34, freqData.length);
-        for (let i = startBin; i < endBin; i++) {
-          vocalSum += freqData[i];
-        }
-        const avg = vocalSum / Math.max(1, endBin - startBin);
-        const open = Math.min(1, Math.max(0, (avg - 18) / 115));
+        let lowSum = 0;
+        const lowEnd = Math.min(6, freqData.length);
+        for (let i = 1; i < lowEnd; i++) lowSum += freqData[i];
+        const lowAvg = lowSum / Math.max(1, lowEnd - 1);
 
-        let sibilantSum = 0;
-        const sibEnd = Math.min(64, freqData.length);
-        for (let i = 20; i < sibEnd; i++) {
-          sibilantSum += freqData[i];
-        }
-        const sibAvg = sibilantSum / Math.max(1, sibEnd - 20);
-        const width = Math.min(0.35, Math.max(-0.2, (sibAvg - 25) / 140));
+        let midSum = 0;
+        const midEnd = Math.min(19, freqData.length);
+        for (let i = 6; i < midEnd; i++) midSum += freqData[i];
+        const midAvg = midSum / Math.max(1, midEnd - 6);
+
+        let highSum = 0;
+        const highEnd = Math.min(48, freqData.length);
+        for (let i = 19; i < highEnd; i++) highSum += freqData[i];
+        const highAvg = highSum / Math.max(1, highEnd - 19);
+
+        const vocalEnergy = lowAvg * 0.42 + midAvg * 0.58;
+        const rawOpen = Math.min(1, Math.max(0, (vocalEnergy - 16) / 110));
+        const prevOpen = telemetryRef.current.mouthOpen;
+        const open = prevOpen + (rawOpen - prevOpen) * (rawOpen > prevOpen ? 0.45 : 0.28);
+
+        const rawRound = Math.min(
+          1,
+          Math.max(0, (lowAvg - highAvg * 1.12 - 6) / 62)
+        );
+        const prevRound = telemetryRef.current.roundness;
+        const roundness = prevRound + (rawRound - prevRound) * 0.3;
+
+        const width = Math.min(0.35, Math.max(-0.2, (highAvg - 22) / 130));
+        const smile = Math.min(0.32, Math.max(0.05, 0.28 - open * 0.22));
 
         telemetryRef.current = {
           mouthOpen: open,
           mouthWidth: width,
+          roundness,
+          smile,
           isSpeaking: true,
+          isListening: telemetryRef.current.isListening,
         };
-        setFallbackMouth(open);
+
+        if (!shouldRender3DRef.current) {
+          const now = performance.now();
+          if (now - lastFallbackSync > 45) {
+            lastFallbackSync = now;
+            setFallbackMouth(open);
+            setFallbackRoundness(roundness);
+          }
+        }
         rafRef.current = requestAnimationFrame(sampleMouth);
       };
 
@@ -226,8 +272,16 @@ export function TalkingAvatarHub() {
         cancelAnimationFrame(rafRef.current);
         rafRef.current = 0;
       }
-      telemetryRef.current = { mouthOpen: 0, mouthWidth: 0, isSpeaking: false };
+      telemetryRef.current = {
+        mouthOpen: 0,
+        mouthWidth: 0,
+        roundness: 0,
+        smile: 0.35,
+        isSpeaking: false,
+        isListening: telemetryRef.current.isListening,
+      };
       setFallbackMouth(0);
+      setFallbackRoundness(0);
       setIsSpeaking(false);
       setIsPaused(true);
       return;
@@ -245,6 +299,52 @@ export function TalkingAvatarHub() {
     setIsPaused(true);
   }, [isSpeaking, stopAudioNodesOnly]);
 
+  const startFallbackLipLoop = useCallback(
+    (initialPulse = 0) => {
+      const startTime = performance.now();
+      let syllablePulse = initialPulse;
+      let lastFallbackSync = 0;
+
+      const tick = () => {
+        const elapsed = (performance.now() - startTime) / 1000;
+        const breathGate =
+          0.32 + 0.68 * Math.max(0, Math.sin(elapsed * 2.2 + 0.5));
+        const cadence =
+          (Math.abs(Math.sin(elapsed * 9.6)) * 0.54 +
+            Math.abs(Math.sin(elapsed * 14.5)) * 0.28) *
+          breathGate;
+        syllablePulse = syllablePulse * 0.62 + cadence * 0.38;
+        const openVal = Math.min(0.92, syllablePulse);
+        const widthVal = Math.sin(elapsed * 6.6) * 0.22;
+        const roundVal = Math.max(0, Math.sin(elapsed * 3.0));
+
+        telemetryRef.current = {
+          mouthOpen: openVal,
+          mouthWidth: widthVal,
+          roundness: roundVal,
+          smile: Math.max(0.08, 0.26 - openVal * 0.2),
+          isSpeaking: true,
+          isListening: telemetryRef.current.isListening,
+        };
+        if (!shouldRender3DRef.current) {
+          const now = performance.now();
+          if (now - lastFallbackSync > 45) {
+            lastFallbackSync = now;
+            setFallbackMouth(openVal);
+            setFallbackRoundness(roundVal);
+          }
+        }
+        rafRef.current = requestAnimationFrame(tick);
+      };
+
+      rafRef.current = requestAnimationFrame(tick);
+      return () => {
+        syllablePulse = 0.85;
+      };
+    },
+    []
+  );
+
   const resumePlayback = useCallback(async () => {
     if (!isPaused) return;
 
@@ -254,22 +354,7 @@ export function TalkingAvatarHub() {
       }
       setIsPaused(false);
       setIsSpeaking(true);
-      const startTime = performance.now();
-      const animateFallback = () => {
-        const elapsed = (performance.now() - startTime) / 1000;
-        const openVal = Math.min(
-          0.8,
-          Math.abs(Math.sin(elapsed * 10.5)) * 0.65
-        );
-        telemetryRef.current = {
-          mouthOpen: openVal,
-          mouthWidth: Math.sin(elapsed * 6.5) * 0.2,
-          isSpeaking: true,
-        };
-        setFallbackMouth(openVal);
-        rafRef.current = requestAnimationFrame(animateFallback);
-      };
-      rafRef.current = requestAnimationFrame(animateFallback);
+      startFallbackLipLoop(0.3);
       return;
     }
 
@@ -280,7 +365,7 @@ export function TalkingAvatarHub() {
       }
       startBufferPlaybackAt(pausedOffsetRef.current);
     }
-  }, [isPaused, startBufferPlaybackAt]);
+  }, [isPaused, startBufferPlaybackAt, startFallbackLipLoop]);
 
   const speakWithWebSpeechFallback = useCallback(
     (text: string) => {
@@ -305,36 +390,17 @@ export function TalkingAvatarHub() {
         voices.find((v) => v.lang.startsWith("es"));
       if (spanishVoice) utterance.voice = spanishVoice;
 
-      let syllablePulse = 0;
-      const startTime = performance.now();
-
-      const animateFallbackLips = () => {
-        const elapsed = (performance.now() - startTime) / 1000;
-        const cadence =
-          Math.abs(Math.sin(elapsed * 11.5)) * 0.52 +
-          Math.abs(Math.sin(elapsed * 6.3)) * 0.28;
-        syllablePulse = syllablePulse * 0.65 + cadence * 0.35;
-        const openVal = Math.min(0.88, syllablePulse);
-        const widthVal = Math.sin(elapsed * 7.2) * 0.25;
-
-        telemetryRef.current = {
-          mouthOpen: openVal,
-          mouthWidth: widthVal,
-          isSpeaking: true,
-        };
-        setFallbackMouth(openVal);
-        rafRef.current = requestAnimationFrame(animateFallbackLips);
-      };
+      let triggerPulse: (() => void) | null = null;
 
       utterance.onstart = () => {
         setIsPaused(false);
         setIsSpeaking(true);
         setAwaitingGesture(false);
-        rafRef.current = requestAnimationFrame(animateFallbackLips);
+        triggerPulse = startFallbackLipLoop(0);
       };
 
       utterance.onboundary = () => {
-        syllablePulse = 0.85;
+        triggerPulse?.();
       };
 
       utterance.onend = () => stopPlayback();
@@ -342,7 +408,7 @@ export function TalkingAvatarHub() {
 
       window.speechSynthesis.speak(utterance);
     },
-    [isMuted, stopPlayback]
+    [isMuted, startFallbackLipLoop, stopPlayback]
   );
 
   const speakText = useCallback(
@@ -602,6 +668,8 @@ export function TalkingAvatarHub() {
           <CSSPortraitFallback
             isSpeaking={isSpeaking}
             mouthOpen={fallbackMouth}
+            roundness={fallbackRoundness}
+            isListening={isListening}
           />
         ) : (
           <WebGLErrorBoundary
@@ -609,6 +677,8 @@ export function TalkingAvatarHub() {
               <CSSPortraitFallback
                 isSpeaking={isSpeaking}
                 mouthOpen={fallbackMouth}
+                roundness={fallbackRoundness}
+                isListening={isListening}
               />
             }
           >
@@ -617,6 +687,8 @@ export function TalkingAvatarHub() {
                 <CSSPortraitFallback
                   isSpeaking={isSpeaking}
                   mouthOpen={fallbackMouth}
+                  roundness={fallbackRoundness}
+                  isListening={isListening}
                 />
               }
             >
