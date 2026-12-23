@@ -152,9 +152,7 @@ function PortraitMesh({
 
   const texture = useMemo(() => {
     const loader = new THREE.TextureLoader();
-    const tex = loader.load("/images/avatar/avatar-sheet.webp", () => {
-      readyRef.current = 1;
-    });
+    const tex = loader.load("/images/avatar/avatar-sheet.webp");
     tex.colorSpace = THREE.SRGBColorSpace;
     tex.generateMipmaps = false;
     tex.minFilter = THREE.LinearFilter;
@@ -185,6 +183,9 @@ function PortraitMesh({
   }, [texture]);
 
   useFrame((state, delta) => {
+    if (readyRef.current === 0 && texture.image) {
+      readyRef.current = 1;
+    }
     const d = Math.min(delta, 0.05);
     const t = state.clock.elapsedTime;
     const { mouthOpen, roundness, smile, isSpeaking, isListening } =

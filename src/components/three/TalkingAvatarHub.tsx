@@ -63,6 +63,55 @@ interface SpeechRecognitionLike {
   onend: (() => void) | null;
 }
 
+const MALE_VOICE_RE =
+  /\b(lorenzo|raul|raúl|pablo|jorge|diego|alvaro|álvaro|tomas|tomás|gonzalo|rodrigo|mateo|emilio|enrique|carlos|juan|antonio|rafael|andres|andrés|sebastian|sebastián|alonso|ramon|ramón|gerardo|hector|héctor|lucas|santiago|miguel|daniel|alejandro|sergio|javier|marcos|nicolas|nicolás|luis|pedro|david|mario|fernando|eduardo|gustavo|oscar|óscar|manuel|ivan|iván|ruben|rubén|esteban|matias|matías|gabriel|angel|ángel|male|hombre|masculin)\b/i;
+
+const FEMALE_VOICE_RE =
+  /\b(catalina|francisca|sabina|helena|elena|laura|monica|mónica|paulina|marisol|sofia|sofía|lucia|lucía|paloma|dalia|elvira|salome|salomé|andrea|carmen|valeria|camila|claudia|veronica|verónica|isabela|isabella|maria|maría|ximena|paola|natalia|daniela|patricia|angelica|angélica|female|mujer|femenin)\b/i;
+
+function scoreMaleSpanishVoice(voice: SpeechSynthesisVoice): number {
+  const lang = voice.lang.toLowerCase();
+  if (!lang.startsWith("es")) return -1;
+
+  let score = 0;
+  if (MALE_VOICE_RE.test(voice.name)) {
+    score += 100;
+  } else if (FEMALE_VOICE_RE.test(voice.name)) {
+    score -= 50;
+  } else {
+    score += 10;
+  }
+
+  if (lang.startsWith("es-cl")) score += 25;
+  else if (/^es-(419|mx|ar|co|pe|us)/.test(lang)) score += 15;
+  else if (lang.startsWith("es-es")) score += 10;
+  else score += 5;
+
+  if (/natural|online|enhanced|premium|neural/i.test(voice.name)) {
+    score += 8;
+  }
+
+  return score;
+}
+
+function getRankedSpanishVoices(
+  voices: SpeechSynthesisVoice[]
+): SpeechSynthesisVoice[] {
+  return voices
+    .filter((v) => v.lang.toLowerCase().startsWith("es"))
+    .sort((a, b) => scoreMaleSpanishVoice(b) - scoreMaleSpanishVoice(a));
+}
+
+function formatVoiceLabel(voice: SpeechSynthesisVoice): string {
+  const cleanName = voice.name
+    .replace(/^Microsoft\s+/i, "")
+    .replace(/\s+Online\s+\(Natural\)\s*-\s*Spanish.*$/i, "")
+    .replace(/\s*\(.*?\)\s*/g, " ")
+    .trim();
+  const isMale = MALE_VOICE_RE.test(voice.name);
+  return `${cleanName} (${voice.lang})${isMale ? " · M" : ""}`;
+}
+
 export function TalkingAvatarHub() {
   const capability = useDeviceCapability();
 
@@ -80,6 +129,10 @@ export function TalkingAvatarHub() {
   const [voiceModeLabel, setVoiceModeLabel] = useState(
     "RAG Web + ElevenLabs Activa"
   );
+  const [availableVoices, setAvailableVoices] = useState<
+    SpeechSynthesisVoice[]
+  >([]);
+  const [selectedVoiceURI, setSelectedVoiceURI] = useState<string>("");
   const [awaitingGesture, setAwaitingGesture] = useState(false);
   const [fallbackMouth, setFallbackMouth] = useState(0);
   const [fallbackRoundness, setFallbackRoundness] = useState(0);
@@ -367,8 +420,28 @@ export function TalkingAvatarHub() {
     }
   }, [isPaused, startBufferPlaybackAt, startFallbackLipLoop]);
 
+  // Load browser speech synthesis voices and default to best male Spanish voice
+  useEffect(() => {
+    if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
+
+    const syncVoices = () => {
+      const ranked = getRankedSpanishVoices(window.speechSynthesis.getVoices());
+      setAvailableVoices(ranked);
+      setSelectedVoiceURI((prev) => {
+        if (prev && ranked.some((v) => v.voiceURI === prev)) return prev;
+        return ranked[0]?.voiceURI ?? "";
+      });
+    };
+
+    syncVoices();
+    window.speechSynthesis.addEventListener("voiceschanged", syncVoices);
+    return () => {
+      window.speechSynthesis.removeEventListener("voiceschanged", syncVoices);
+    };
+  }, []);
+
   const speakWithWebSpeechFallback = useCallback(
-    (text: string) => {
+    (text: string, overrideVoiceURI?: string) => {
       if (
         isMuted ||
         typeof window === "undefined" ||
@@ -381,14 +454,22 @@ export function TalkingAvatarHub() {
       usingFallbackSpeechRef.current = true;
       const utterance = new SpeechSynthesisUtterance(text);
       utterance.lang = "es-CL";
-      utterance.rate = 1.02;
-      utterance.pitch = 0.96;
 
-      const voices = window.speechSynthesis.getVoices();
-      const spanishVoice =
-        voices.find((v) => v.lang.startsWith("es-CL")) ??
-        voices.find((v) => v.lang.startsWith("es"));
-      if (spanishVoice) utterance.voice = spanishVoice;
+      const ranked = getRankedSpanishVoices(window.speechSynthesis.getVoices());
+      const targetURI = overrideVoiceURI ?? selectedVoiceURI;
+      const chosenVoice =
+        ranked.find((v) => v.voiceURI === targetURI) ?? ranked[0];
+
+      if (chosenVoice) {
+        utterance.voice = chosenVoice;
+        utterance.lang = chosenVoice.lang || "es-CL";
+      }
+
+      const isExplicitMale = chosenVoice
+        ? MALE_VOICE_RE.test(chosenVoice.name)
+        : false;
+      utterance.rate = isExplicitMale ? 1.0 : 0.97;
+      utterance.pitch = isExplicitMale ? 0.93 : 0.72;
 
       let triggerPulse: (() => void) | null = null;
 
@@ -408,7 +489,7 @@ export function TalkingAvatarHub() {
 
       window.speechSynthesis.speak(utterance);
     },
-    [isMuted, startFallbackLipLoop, stopPlayback]
+    [isMuted, selectedVoiceURI, startFallbackLipLoop, stopPlayback]
   );
 
   const speakText = useCallback(
@@ -447,7 +528,7 @@ export function TalkingAvatarHub() {
 
         if (!res.ok) {
           setElevenConfigured(false);
-          setVoiceModeLabel("RAG Web + Voz Local");
+          setVoiceModeLabel("RAG Web + Voz Masculina");
           setIsLoadingAudio(false);
           if (!isAutoWelcome) {
             speakWithWebSpeechFallback(text);
@@ -517,7 +598,7 @@ export function TalkingAvatarHub() {
         const ok = Boolean(data.configured);
         setElevenConfigured(ok);
         setVoiceModeLabel(
-          ok ? "RAG Web + ElevenLabs Activa" : "RAG Web + Voz Local"
+          ok ? "RAG Web + ElevenLabs Activa" : "RAG Web + Voz Masculina"
         );
         if (!welcomeTriggeredRef.current) {
           welcomeTriggeredRef.current = true;
@@ -527,7 +608,7 @@ export function TalkingAvatarHub() {
       .catch(() => {
         if (!active) return;
         setElevenConfigured(false);
-        setVoiceModeLabel("RAG Web + Voz Local");
+        setVoiceModeLabel("RAG Web + Voz Masculina");
         setAwaitingGesture(true);
       });
 
@@ -794,11 +875,35 @@ export function TalkingAvatarHub() {
 
       {/* RAG Conversational Transcript + Direct Section Guidance */}
       <div className="glass-panel rounded-2xl p-4 space-y-3">
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="inline-flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-wider text-cyan-300">
             <Sparkles className="h-3 w-3" />
             Asistente Virtual · Guía RAG del Portafolio
           </span>
+
+          {elevenConfigured === false && availableVoices.length > 0 && (
+            <label className="inline-flex items-center gap-1.5 font-mono text-[10px] text-slate-400">
+              <span>Voz:</span>
+              <select
+                value={selectedVoiceURI}
+                onChange={(e) => {
+                  const nextURI = e.target.value;
+                  setSelectedVoiceURI(nextURI);
+                  if (isSpeaking && usingFallbackSpeechRef.current) {
+                    speakWithWebSpeechFallback(replyText, nextURI);
+                  }
+                }}
+                aria-label="Seleccionar voz del asistente"
+                className="max-w-[180px] truncate rounded-lg border border-white/15 bg-cosmos-950/90 px-2 py-0.5 font-mono text-[10px] text-slate-200 focus:border-cyan-400 focus:outline-none cursor-pointer"
+              >
+                {availableVoices.map((v) => (
+                  <option key={v.voiceURI} value={v.voiceURI}>
+                    {formatVoiceLabel(v)}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
         </div>
 
         <p className="text-xs leading-relaxed text-slate-200">{replyText}</p>
